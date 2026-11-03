@@ -98,16 +98,17 @@ def train_regression_model(conn):
     )
 
     # Separate training and testing data
-    train = df[
-        (df["ts_utc"] >= "2024-01-01")
-        & (df["ts_utc"] < "2025-01-01")
-    ].copy()
+train = df[
+    (df["ts_utc"] >= "2024-01-01") &
+    (df["ts_utc"] < "2025-01-01") &
+    (df["future_ts"] < "2025-01-01")
+].copy()
 
-    test = df[
-        (df["ts_utc"] >= "2025-01-01")
-        & (df["ts_utc"] < "2025-07-01")
-    ].copy()
-
+test = df[
+    (df["ts_utc"] >= "2025-01-01") &
+    (df["ts_utc"] < "2025-07-01") &
+    (df["future_ts"] < "2025-07-01")
+].copy()
     features = [
         "close",
         "recent_return",

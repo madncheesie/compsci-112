@@ -109,7 +109,7 @@ test = df[
     (df["ts_utc"] < "2025-07-01") &
     (df["future_ts"] < "2025-07-01")
 ].copy()
-    features = [
+features = [
         "close",
         "recent_return",
         "high_low_range",
@@ -152,8 +152,8 @@ test = df[
     print("Intercept:", model.intercept_)
 
 
-def main():
-    if not DB_PATH.is_file():
+    def main():
+      if not DB_PATH.is_file():
         raise FileNotFoundError(
             f"Cannot see {DB_PATH}. Connect to the NAS using the CS-Students "
             "account in PowerShell first."
@@ -234,5 +234,5 @@ def main():
     print("\nExploration and model training complete.")
 
 
-if __name__ == "__main__":
-    main()
+    if __name__ == "__main__":
+      main()

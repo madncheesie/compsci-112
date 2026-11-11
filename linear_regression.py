@@ -1,23 +1,24 @@
-
 import sqlite3
 import pandas as pd
 import numpy as np
 
-from sklearn.linear_model import LinearRegression
+from sklearn.linear_model import LinearRegression, Ridge
+from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import (
     mean_absolute_error,
     mean_squared_error,
     r2_score
 )
 
-# ==========================================
+# ============================================================
 # 1. CONNECT TO DATABASE
-# ==========================================
+# ============================================================
 
-DB_URI = "file:////192.168.1.95/CS-CLASSROOM/intraday_5m.sqlite?mode=ro&immutable=1"
+from pathlib import Path
 
-conn = sqlite3.connect(DB_URI, uri=True)
+DB_PATH = Path(__file__).resolve().parent / "data" / "model_stocks.sqlite"
 
+conn = sqlite3.connect(DB_PATH)
 query = """
 SELECT symbol, ts_utc, open, high, low, close, volume
 FROM bars_5m
@@ -30,237 +31,154 @@ ORDER BY symbol, ts_utc;
 df = pd.read_sql_query(query, conn)
 conn.close()
 
+if df.empty:
+    raise ValueError(
+        "No stock data was loaded. Check the database path and SQL query."
+    )
+
 df["ts_utc"] = pd.to_datetime(df["ts_utc"], utc=True)
 df = df.sort_values(["symbol", "ts_utc"]).copy()
 
-# ==========================================
-# 2. CALCULATE FEATURES
-# ==========================================
+# ============================================================
+# 2. FEATURE ENGINEERING
+# ============================================================
 
-# Most recent 5-minute return
+# Convert timestamps to New York time and identify each session.
+market_time = df["ts_utc"].dt.tz_convert("America/New_York")
+df["session_date"] = market_time.dt.date
+
+session_groups = df.groupby(["symbol", "session_date"], sort=False)
+
+# Returns over different recent periods.
 df["recent_return"] = (
-    df.groupby("symbol")["close"].pct_change() * 100
+    session_groups["close"].pct_change() * 100
 )
-
-# Returns over longer time periods
 df["return_3bar"] = (
-    df.groupby("symbol")["close"].pct_change(3) * 100
+    session_groups["close"].pct_change(3) * 100
 )
-
 df["return_6bar"] = (
-    df.groupby("symbol")["close"].pct_change(6) * 100
+    session_groups["close"].pct_change(6) * 100
 )
-
 df["return_12bar"] = (
-    df.groupby("symbol")["close"].pct_change(12) * 100
+    session_groups["close"].pct_change(12) * 100
 )
 
-# Price range within each bar
-df["high_low_range"] = df["high"] - df["low"]
+# Current five-minute high-low range, expressed as a percentage.
+df["high_low_range"] = (
+    (df["high"] - df["low"]) / df["close"] * 100
+)
 
-# Recent volatility
+# Rolling volatility, using only current and previous completed bars.
 df["volatility_12bar"] = (
-    df.groupby("symbol")["recent_return"]
-    .transform(lambda x: x.rolling(12).std())
+    session_groups["recent_return"]
+    .transform(lambda values: values.rolling(12).std())
 )
 
-# Compare current volume with previous 12-bar average
+# Compare current volume with the previous 12 bars.
+# shift(1) prevents the current bar from being included in its own average.
 df["average_volume"] = (
-    df.groupby("symbol")["volume"]
-    .transform(lambda x: x.shift(1).rolling(12).mean())
+    session_groups["volume"]
+    .transform(lambda values: values.shift(1).rolling(12).mean())
 )
-
 df["volume_ratio"] = df["volume"] / df["average_volume"]
 
-# ==========================================
-# 3. CALCULATE 15-MINUTE FUTURE RETURN
-# ==========================================
+# Market and relative returns at the same timestamp.
+# Each stock's market_return is calculated from the OTHER stocks.
+same_time_returns = df.groupby("ts_utc")["recent_return"]
+total_returns = same_time_returns.transform("sum")
+stock_count = same_time_returns.transform("count")
 
-df["future_close"] = (
-    df.groupby("symbol")["close"].shift(-3)
+df["market_return"] = np.where(
+    stock_count > 1,
+    (total_returns - df["recent_return"]) / (stock_count - 1),
+    np.nan
+)
+df["relative_return"] = df["recent_return"] - df["market_return"]
+
+# Time-of-day features based on the regular US trading session.
+# The regular session runs from 9:30 AM to 4:00 PM New York time.
+minutes_after_midnight = (
+    market_time.dt.hour * 60 + market_time.dt.minute
+)
+df["minutes_since_open"] = minutes_after_midnight - (9 * 60 + 30)
+df["session_progress"] = df["minutes_since_open"] / 390
+
+# A cyclical representation of position within the 6.5-hour session.
+df["time_sin"] = np.sin(
+    2 * np.pi * df["minutes_since_open"] / 390
+)
+df["time_cos"] = np.cos(
+    2 * np.pi * df["minutes_since_open"] / 390
 )
 
-df["future_ts"] = (
-    df.groupby("symbol")["ts_utc"].shift(-3)
-)
+# Broad opening and closing periods (first/last 60 minutes).
+df["opening_period"] = (
+    (df["minutes_since_open"] >= 0) &
+    (df["minutes_since_open"] < 60)
+).astype(int)
+
+df["closing_period"] = (
+    (df["minutes_since_open"] >= 330) &
+    (df["minutes_since_open"] < 390)
+).astype(int)
+
+# ============================================================
+# 3. CREATE THE 15-MINUTE TARGET
+# ============================================================
+
+# Three five-minute bars ahead, calculated separately for each stock.
+df["future_close"] = df.groupby("symbol")["close"].shift(-3)
+df["future_ts"] = df.groupby("symbol")["ts_utc"].shift(-3)
 
 df["future_return"] = (
     (df["future_close"] - df["close"]) / df["close"]
 ) * 100
 
-# ==========================================
+df["future_interval"] = df["future_ts"] - df["ts_utc"]
+
+# Keep only observations whose target is exactly 15 minutes later.
+df = df[
+    df["future_interval"] == pd.Timedelta(minutes=15)
+].copy()
+
+# ============================================================
 # 4. DATA QUALITY CHECKS
-# ==========================================
+# ============================================================
 
 print("\n========== DATA QUALITY CHECKS ==========")
 
-print("\n1. Missing values:")
-print(df[[
-    "open", "high", "low", "close", "volume",
-    "recent_return", "future_return"
-]].isna().sum())
+print("\nMissing values in key columns:")
+print(
+    df[[
+        "open", "high", "low", "close", "volume",
+        "recent_return", "return_3bar", "return_6bar",
+        "return_12bar", "volatility_12bar",
+        "volume_ratio", "market_return", "future_return"
+    ]].isna().sum()
+)
 
-print("\n2. Duplicate timestamps:")
-duplicates = df.duplicated(
-    subset=["symbol", "ts_utc"]
-).sum()
+print("\nDuplicate symbol/timestamp rows:")
+print(df.duplicated(subset=["symbol", "ts_utc"]).sum())
 
-print("Total duplicate rows:", duplicates)
-
-print(df.groupby("symbol").apply(
-    lambda stock: stock.duplicated(
-        subset=["ts_utc"]
-    ).sum()
-))
-
-print("\n3. Prediction time intervals:")
-
-df["future_interval"] = df["future_ts"] - df["ts_utc"]
-
-print(df["future_interval"].value_counts().head(10))
-
-exact_15 = (
-    df["future_interval"] == pd.Timedelta(minutes=15)
-).sum()
-
-total_intervals = df["future_interval"].notna().sum()
-
-print("Exactly 15 minutes ahead:", exact_15)
-print("Total available intervals:", total_intervals)
-
-if total_intervals > 0:
-    print(
-        "Percentage exactly 15 minutes:",
-        round(exact_15 / total_intervals * 100, 2),
-        "%"
-    )
-
-print("\n4. Invalid prices:")
-
+print("\nInvalid prices:")
 price_columns = ["open", "high", "low", "close"]
-
 print("Zero or negative prices:")
 print((df[price_columns] <= 0).sum())
-
 print("High lower than low:", (df["high"] < df["low"]).sum())
 
-print(
-    "High lower than open or close:",
-    (df["high"] < df[["open", "close"]].max(axis=1)).sum()
-)
-
-print(
-    "Low higher than open or close:",
-    (df["low"] > df[["open", "close"]].min(axis=1)).sum()
-)
-
-print("\n5. Volume checks:")
-print("Negative volume:", (df["volume"] < 0).sum())
-print("Zero volume:", (df["volume"] == 0).sum())
-
-print("\n6. Rows by stock:")
+print("\nRows by stock:")
 print(df.groupby("symbol").size())
 
-print("\n========== END DATA QUALITY CHECKS ==========\n")
+print("\nExact 15-minute target intervals:")
+print(df["future_interval"].value_counts())
 
-# ==========================================
-# 5. CLEAN DATA
-# ==========================================
-
-df = df.dropna(
-    subset=[
-        "recent_return",
-        "return_3bar",
-        "return_6bar",
-        "return_12bar",
-        "high_low_range",
-        "volatility_12bar",
-        "volume_ratio",
-        "future_return",
-        "future_ts"
-    ]
-).copy()
-
-# Keep only observations with an exact 15-minute target
-df = df[
-    df["future_ts"] - df["ts_utc"]
-    == pd.Timedelta(minutes=15)
-].copy()
-
-# ==========================================
-# 6. SPLIT TRAINING, VALIDATION, AND TESTING
-# ==========================================
-
-# Training: January through October 2024
-fit_train = df[
-    (df["ts_utc"] >= "2024-01-01") &
-    (df["ts_utc"] < "2024-11-01") &
-    (df["future_ts"] < "2024-11-01")
-].copy()
-
-# Validation: November through December 2024
-validation = df[
-    (df["ts_utc"] >= "2024-11-01") &
-    (df["ts_utc"] < "2025-01-01") &
-    (df["future_ts"] < "2025-01-01")
-].copy()
-
-# Final training data: all of 2024
-train = df[
-    (df["ts_utc"] >= "2024-01-01") &
-    (df["ts_utc"] < "2025-01-01") &
-    (df["future_ts"] < "2025-01-01")
-].copy()
-
-# Final testing: January through June 2025
-test = df[
-    (df["ts_utc"] >= "2025-01-01") &
-    (df["ts_utc"] < "2025-07-01") &
-    (df["future_ts"] < "2025-07-01")
-].copy()
-
-print("\n========== DATA SPLITS ==========")
-
-print("Model training rows:", len(fit_train))
-print("Validation rows:", len(validation))
-print("Final training rows:", len(train))
-print("Final testing rows:", len(test))
-
-print("\nFinal training data by stock:")
-print(train.groupby("symbol").size())
-
-print("\nTesting data by stock:")
-print(test.groupby("symbol").size())
-
-# ==========================================
-# 7. SELECT FEATURES
-# ==========================================
-
-features = [
-    "close",
-    "recent_return",
-    "high_low_range",
-    "volume",
-    "return_3bar",
-    "return_6bar",
-    "return_12bar",
-    "volatility_12bar",
-    "volume_ratio"
-]
+# ============================================================
+# 5. DEFINE FEATURE SETS
+# ============================================================
 
 target = "future_return"
 
-# Test different combinations of features
 feature_sets = {
-    "All 9 features": features,
-
-    "Original 4 features": [
-        "close",
-        "recent_return",
-        "high_low_range",
-        "volume"
-    ],
-
     "Returns and volatility": [
         "recent_return",
         "return_3bar",
@@ -269,78 +187,271 @@ feature_sets = {
         "volatility_12bar"
     ],
 
-    "Momentum and volume": [
+    "Returns and market": [
+        "recent_return",
         "return_3bar",
         "return_6bar",
         "return_12bar",
-        "volume_ratio"
+        "volatility_12bar",
+        "market_return",
+        "relative_return"
+    ],
+
+    "Volume and momentum": [
+        "recent_return",
+        "return_3bar",
+        "return_6bar",
+        "return_12bar",
+        "volatility_12bar",
+        "volume_ratio",
+        "high_low_range"
+    ],
+
+    "Session-aware": [
+        "recent_return",
+        "return_3bar",
+        "return_6bar",
+        "return_12bar",
+        "volatility_12bar",
+        "market_return",
+        "relative_return",
+        "session_progress",
+        "time_sin",
+        "time_cos",
+        "opening_period",
+        "closing_period"
+    ],
+
+    "Combined features": [
+        "recent_return",
+        "return_3bar",
+        "return_6bar",
+        "return_12bar",
+        "volatility_12bar",
+        "market_return",
+        "relative_return",
+        "volume_ratio",
+        "high_low_range",
+        "session_progress",
+        "time_sin",
+        "time_cos",
+        "opening_period",
+        "closing_period"
     ]
 }
 
-# ==========================================
-# 8. COMPARE FEATURE COMBINATIONS
-# ==========================================
+# Require the union of candidate features so every candidate is evaluated
+# on the same observations. This makes the comparison fair.
+all_candidate_features = sorted({
+    feature
+    for selected in feature_sets.values()
+    for feature in selected
+})
 
-print("\n========== FEATURE COMPARISON ==========")
+df = df.dropna(
+    subset=all_candidate_features + [target, "future_ts"]
+).copy()
 
-results = []
+# ============================================================
+# 6. CHRONOLOGICAL TRAIN / VALIDATION / TEST SPLITS
+# ============================================================
 
-for name, selected_features in feature_sets.items():
+# Model selection training: January through October 2024.
+fit_train = df[
+    (df["ts_utc"] >= "2024-01-01") &
+    (df["ts_utc"] < "2024-11-01") &
+    (df["future_ts"] < "2024-11-01")
+].copy()
 
+# Validation: November and December 2024.
+validation = df[
+    (df["ts_utc"] >= "2024-11-01") &
+    (df["ts_utc"] < "2025-01-01") &
+    (df["future_ts"] < "2025-01-01")
+].copy()
+
+# Final model training: all of 2024.
+train = df[
+    (df["ts_utc"] >= "2024-01-01") &
+    (df["ts_utc"] < "2025-01-01") &
+    (df["future_ts"] < "2025-01-01")
+].copy()
+
+# Final test: January through June 2025.
+test = df[
+    (df["ts_utc"] >= "2025-01-01") &
+    (df["ts_utc"] < "2025-07-01") &
+    (df["future_ts"] < "2025-07-01")
+].copy()
+
+if fit_train.empty or validation.empty or train.empty or test.empty:
+    raise ValueError(
+        "One of the chronological data splits is empty. "
+        "Check the available database dates."
+    )
+
+print("\n========== DATA SPLITS ==========")
+print("Model-selection training rows:", len(fit_train))
+print("Validation rows:", len(validation))
+print("Final training rows:", len(train))
+print("Final testing rows:", len(test))
+
+print("\nFinal training rows by stock:")
+print(train.groupby("symbol").size())
+
+print("\nTesting rows by stock:")
+print(test.groupby("symbol").size())
+
+# ============================================================
+# 7. MODEL DEFINITIONS
+# ============================================================
+
+class StandardizedRidge:
+    """
+    Ridge regression with standardized input features.
+
+    This wrapper keeps the same interface the dashboard expects:
+    predict(), coef_, and intercept_.
+    """
+
+    def __init__(self, alpha=1.0):
+        self.alpha = alpha
+        self.scaler = StandardScaler()
+        self.regression = Ridge(alpha=alpha)
+        self.coef_ = None
+        self.intercept_ = None
+
+    def fit(self, X, y):
+        X_scaled = self.scaler.fit_transform(X)
+        self.regression.fit(X_scaled, y)
+
+        # Convert coefficients back to the original feature scale
+        # so the dashboard can display interpretable coefficients.
+        self.coef_ = (
+            self.regression.coef_ / self.scaler.scale_
+        )
+        self.intercept_ = (
+            self.regression.intercept_
+            - np.dot(
+                self.regression.coef_,
+                self.scaler.mean_ / self.scaler.scale_
+            )
+        )
+        return self
+
+    def predict(self, X):
+        X_scaled = self.scaler.transform(X)
+        return self.regression.predict(X_scaled)
+
+
+def make_model(model_type, alpha=None):
+    if model_type == "Linear Regression":
+        return LinearRegression()
+
+    if model_type == "Ridge":
+        return StandardizedRidge(alpha=alpha)
+
+    raise ValueError(f"Unknown model type: {model_type}")
+
+
+def calculate_metrics(actual, predicted):
+    return {
+        "mae": mean_absolute_error(actual, predicted),
+        "rmse": np.sqrt(mean_squared_error(actual, predicted)),
+        "r2": r2_score(actual, predicted)
+    }
+
+
+# ============================================================
+# 8. COMPARE FEATURE SETS AND LINEAR MODEL TYPES
+# ============================================================
+
+print("\n========== VALIDATION MODEL COMPARISON ==========")
+
+validation_baseline = np.zeros(len(validation))
+baseline_validation_mae = mean_absolute_error(
+    validation[target],
+    validation_baseline
+)
+
+print(
+    "Validation zero-return baseline MAE:",
+    round(baseline_validation_mae, 6)
+)
+
+candidate_results = []
+
+# Test ordinary linear regression and several Ridge strengths.
+model_options = [
+    ("Linear Regression", None),
+    ("Ridge", 0.1),
+    ("Ridge", 1.0),
+    ("Ridge", 10.0),
+    ("Ridge", 100.0)
+]
+
+for feature_name, selected_features in feature_sets.items():
     X_fit = fit_train[selected_features]
     y_fit = fit_train[target]
 
     X_val = validation[selected_features]
     y_val = validation[target]
 
-    # Train Linear Regression
-    model = LinearRegression()
-    model.fit(X_fit, y_fit)
+    for model_type, alpha in model_options:
+        model = make_model(model_type, alpha)
+        model.fit(X_fit, y_fit)
 
-    # Make validation predictions
-    predictions = model.predict(X_val)
+        predictions = model.predict(X_val)
+        metrics = calculate_metrics(y_val, predictions)
 
-    # Calculate metrics
-    mae = mean_absolute_error(y_val, predictions)
+        label = model_type
+        if alpha is not None:
+            label += f" (alpha={alpha})"
 
-    rmse = np.sqrt(
-        mean_squared_error(y_val, predictions)
-    )
+        candidate_results.append({
+            "feature_name": feature_name,
+            "features": selected_features,
+            "model_name": label,
+            "model_type": model_type,
+            "alpha": alpha,
+            "mae": metrics["mae"],
+            "rmse": metrics["rmse"],
+            "r2": metrics["r2"]
+        })
 
-    r2 = r2_score(y_val, predictions)
+        print(
+            f"\n{feature_name} | {label}\n"
+            f"Validation MAE: {metrics['mae']:.6f}\n"
+            f"Validation RMSE: {metrics['rmse']:.6f}\n"
+            f"Validation R-squared: {metrics['r2']:.6f}"
+        )
 
-    results.append({
-        "name": name,
-        "features": selected_features,
-        "mae": mae,
-        "rmse": rmse,
-        "r2": r2
-    })
+# Select the lowest validation MAE.
+best_result = min(
+    candidate_results,
+    key=lambda result: result["mae"]
+)
 
-    print("\nModel:", name)
-    print("Features:", selected_features)
-    print("Validation MAE:", mae)
-    print("Validation RMSE:", rmse)
-    print("Validation R-squared:", r2)
-
-# ==========================================
-# 9. SELECT BEST FEATURE COMBINATION
-# ==========================================
-
-best_result = min(results, key=lambda result: result["mae"])
-
-best_name = best_result["name"]
 best_features = best_result["features"]
+best_name = (
+    best_result["feature_name"] + " | " +
+    best_result["model_name"]
+)
 
-print("\n========== BEST FEATURE COMBINATION ==========")
-
-print("Best model:", best_name)
+print("\n========== SELECTED MODEL ==========")
+print("Selected configuration:", best_name)
 print("Selected features:", best_features)
 print("Validation MAE:", best_result["mae"])
+print("Validation baseline MAE:", baseline_validation_mae)
 
-# ==========================================
-# 10. TRAIN FINAL LINEAR REGRESSION MODEL
-# ==========================================
+if best_result["mae"] < baseline_validation_mae:
+    print("Validation result: BEATS zero-return baseline")
+else:
+    print("Validation result: DOES NOT beat zero-return baseline")
+
+# ============================================================
+# 9. TRAIN FINAL MODEL ON ALL 2024 DATA
+# ============================================================
 
 X_train = train[best_features]
 y_train = train[target]
@@ -348,96 +459,126 @@ y_train = train[target]
 X_test = test[best_features]
 y_test = test[target]
 
-final_model = LinearRegression()
+final_model = make_model(
+    best_result["model_type"],
+    best_result["alpha"]
+)
 final_model.fit(X_train, y_train)
 
-# Generate final predictions
+# Dashboard-compatible test predictions.
 test_predictions = final_model.predict(X_test)
 
-# ==========================================
-# 11. FINAL MODEL EVALUATION
-# ==========================================
+# ============================================================
+# 10. FINAL TEST EVALUATION
+# ============================================================
 
-mae = mean_absolute_error(y_test, test_predictions)
+final_metrics = calculate_metrics(y_test, test_predictions)
 
-rmse = np.sqrt(
-    mean_squared_error(y_test, test_predictions)
-)
+zero_predictions = np.zeros(len(y_test))
+zero_metrics = calculate_metrics(y_test, zero_predictions)
 
-r2 = r2_score(y_test, test_predictions)
-
-print("\n========== FINAL LINEAR REGRESSION RESULTS ==========")
-
-print("Selected features:", best_name)
+print("\n========== FINAL TEST RESULTS ==========")
+print("Selected configuration:", best_name)
+print("Selected features:", best_features)
 print("Training rows:", len(X_train))
 print("Testing rows:", len(X_test))
 
-print("Mean Absolute Error:", mae)
-print("Root Mean Squared Error:", rmse)
-print("R-squared:", r2)
+print("\nModel performance:")
+print("MAE:", final_metrics["mae"])
+print("RMSE:", final_metrics["rmse"])
+print("R-squared:", final_metrics["r2"])
 
-# ==========================================
-# 12. DISPLAY MODEL COEFFICIENTS
-# ==========================================
+print("\nZero-return baseline:")
+print("MAE:", zero_metrics["mae"])
+print("RMSE:", zero_metrics["rmse"])
+print("R-squared:", zero_metrics["r2"])
 
-print("\nModel coefficients:")
+mae_improvement = (
+    (zero_metrics["mae"] - final_metrics["mae"])
+    / zero_metrics["mae"] * 100
+)
 
-for feature, coefficient in zip(
-    best_features,
-    final_model.coef_
-):
-    print(feature, ":", coefficient)
+print("\nMAE improvement over baseline:", f"{mae_improvement:.4f}%")
 
-# ==========================================
-# 13. ACTUAL VS PREDICTED RETURNS
-# ==========================================
+if final_metrics["mae"] < zero_metrics["mae"]:
+    print("Final test result: MODEL BEATS ZERO-RETURN BASELINE")
+else:
+    print("Final test result: MODEL DOES NOT BEAT ZERO-RETURN BASELINE")
 
-print("\nActual vs Predicted:")
+# Direction accuracy: whether predicted and actual returns have
+# the same positive/negative direction. Zero predictions count
+# as correct only when the actual return is exactly zero.
+direction_accuracy = (
+    np.sign(y_test.to_numpy()) ==
+    np.sign(test_predictions)
+).mean() * 100
 
-for actual, predicted in zip(
-    y_test.head(10),
-    test_predictions[:10]
-):
+print("Direction accuracy:", f"{direction_accuracy:.2f}%")
+
+# ============================================================
+# 11. DISPLAY COEFFICIENTS
+# ============================================================
+
+print("\n========== MODEL COEFFICIENTS ==========")
+
+for feature, coefficient in zip(best_features, final_model.coef_):
+    print(f"{feature}: {coefficient:.10f}")
+
+print("Intercept:", final_model.intercept_)
+
+# ============================================================
+# 12. ACTUAL VS PREDICTED EXAMPLES
+# ============================================================
+
+print("\n========== ACTUAL VS PREDICTED ==========")
+
+for actual, predicted in zip(y_test.head(10), test_predictions[:10]):
     print(
-        "Actual:", actual,
-        "| Predicted:", predicted
+        f"Actual: {actual:.6f}% | "
+        f"Predicted: {predicted:.6f}%"
     )
 
-# ==========================================
-# 14. INDIVIDUAL STOCK PERFORMANCE
-# ==========================================
+# ============================================================
+# 13. INDIVIDUAL STOCK PERFORMANCE
+# ============================================================
 
 print("\n========== INDIVIDUAL STOCK PERFORMANCE ==========")
 
 for symbol in ["AAPL", "MSFT", "NVDA"]:
-
     stock_test = test[test["symbol"] == symbol]
-
     stock_predictions = final_model.predict(
         stock_test[best_features]
     )
 
-    stock_mae = mean_absolute_error(
-        stock_test[target],
+    stock_actual = stock_test[target]
+    stock_zero = np.zeros(len(stock_test))
+
+    stock_metrics = calculate_metrics(
+        stock_actual,
         stock_predictions
     )
-
-    stock_r2 = r2_score(
-        stock_test[target],
-        stock_predictions
+    stock_baseline_mae = mean_absolute_error(
+        stock_actual,
+        stock_zero
     )
 
-    # Baseline: predict zero return every time
-    zero_predictions = np.zeros(len(stock_test))
-
-    zero_mae = mean_absolute_error(
-        stock_test[target],
-        zero_predictions
-    )
+    stock_direction = (
+        np.sign(stock_actual.to_numpy()) ==
+        np.sign(stock_predictions)
+    ).mean() * 100
 
     print(f"\n{symbol}")
-    print("Model MAE:", stock_mae)
-    print("Zero-return MAE:", zero_mae)
-    print("R-squared:", stock_r2)
+    print("Model MAE:", stock_metrics["mae"])
+    print("Zero-return MAE:", stock_baseline_mae)
+    print("RMSE:", stock_metrics["rmse"])
+    print("R-squared:", stock_metrics["r2"])
+    print("Direction accuracy:", f"{stock_direction:.2f}%")
 
-print("\n========== END OF PROGRAM ==========")
+# ============================================================
+# 14. DASHBOARD-COMPATIBLE OUTPUTS
+# ============================================================
+
+# These names are intentionally preserved because dashboard.py
+# imports them directly from this module:
+# lr.test, lr.final_model, lr.best_features, lr.best_name.
+print("\n========== END OF LINEAR REGRESSION PROGRAM ==========")

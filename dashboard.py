@@ -8,8 +8,9 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 import linear_regression as lr
-
+print("DEBUG: Linear regression imported successfully")
 root = tk.Tk()
+print("DEBUG: Dashboard window created")
 root.title("Stock Prediction Dashboard")
 root.geometry("1100x750")
 
@@ -162,3 +163,4 @@ stock_menu.bind(
 )
 
 root.mainloop()
+print("DEBUG: Starting dashboard window")

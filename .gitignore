@@ -1,0 +1,10 @@
+# Credentials
+.env
+
+# Python environment
+.venv/
+__pycache__/
+*.pyc
+
+# Large original database
+data/intraday_5m.sqlite

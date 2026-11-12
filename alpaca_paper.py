@@ -1,14 +1,15 @@
-"""Fetch recent Alpaca bars and display live linear-regression predictions.
+"""Live linear-regression predictions with guarded Alpaca PAPER buys only.
 
-This version is intentionally prediction-only: it does NOT submit orders.
-It reuses the trained model and feature selection from linear_regression.py.
+This script is paper-only (TradingClient(..., paper=True)). It never connects
+ to a live brokerage account and never submits short-sale or sell orders.
+Orders are submitted only when a prediction clears a conservative error-based
+threshold. A tiny prediction is treated as HOLD, not as a trading signal.
 """
 
 import os
-from datetime import timedelta
-
-import numpy as np
+import math
 import pandas as pd
+import numpy as np
 from dotenv import load_dotenv
 
 from alpaca.data.enums import DataFeed
@@ -16,12 +17,16 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
+from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus
+from alpaca.trading.requests import MarketOrderRequest, GetOrdersRequest
 
 SYMBOLS = ["AAPL", "MSFT", "NVDA"]
+DEFAULT_NOTIONAL_USD = 10.0
+DEFAULT_MIN_SIGNAL_PCT = 0.25
 
 
 def make_live_features(bars: pd.DataFrame) -> pd.DataFrame:
-    """Create the same predictor columns used by linear_regression.py."""
+    """Build predictor columns using the same calculations as training."""
     df = bars.copy()
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
     df = df.sort_values(["symbol", "timestamp"]).reset_index(drop=True)
@@ -34,7 +39,6 @@ def make_live_features(bars: pd.DataFrame) -> pd.DataFrame:
     df["return_3bar"] = groups["close"].pct_change(3) * 100
     df["return_6bar"] = groups["close"].pct_change(6) * 100
     df["return_12bar"] = groups["close"].pct_change(12) * 100
-
     df["high_low_range"] = (df["high"] - df["low"]) / df["close"] * 100
     df["volatility_12bar"] = groups["recent_return"].transform(
         lambda values: values.rolling(12).std()
@@ -54,8 +58,8 @@ def make_live_features(bars: pd.DataFrame) -> pd.DataFrame:
     )
     df["relative_return"] = df["recent_return"] - df["market_return"]
 
-    minutes_after_midnight = market_time.dt.hour * 60 + market_time.dt.minute
-    df["minutes_since_open"] = minutes_after_midnight - (9 * 60 + 30)
+    minutes = market_time.dt.hour * 60 + market_time.dt.minute
+    df["minutes_since_open"] = minutes - (9 * 60 + 30)
     df["session_progress"] = df["minutes_since_open"] / 390
     df["time_sin"] = np.sin(2 * np.pi * df["minutes_since_open"] / 390)
     df["time_cos"] = np.cos(2 * np.pi * df["minutes_since_open"] / 390)
@@ -67,7 +71,6 @@ def make_live_features(bars: pd.DataFrame) -> pd.DataFrame:
         (df["minutes_since_open"] >= 330)
         & (df["minutes_since_open"] < 390)
     ).astype(int)
-
     return df
 
 
@@ -76,32 +79,43 @@ def main() -> None:
     api_key = os.getenv("APCA_API_KEY_ID")
     secret_key = os.getenv("APCA_API_SECRET_KEY")
     if not api_key or not secret_key:
-        raise RuntimeError(
-            "Missing APCA_API_KEY_ID or APCA_API_SECRET_KEY GitHub secret."
-        )
+        raise RuntimeError("Missing APCA_API_KEY_ID or APCA_API_SECRET_KEY.")
 
+    # This switch must be explicitly true in the GitHub workflow to place
+    # simulated orders. The client is still hard-coded to paper=True below.
+    enable_orders = os.getenv("ENABLE_PAPER_ORDERS", "false").lower() == "true"
+    order_notional = float(os.getenv("PAPER_ORDER_NOTIONAL_USD", str(DEFAULT_NOTIONAL_USD)))
+    min_signal_pct = float(os.getenv("MIN_SIGNAL_PCT", str(DEFAULT_MIN_SIGNAL_PCT)))
+    if not math.isfinite(order_notional) or not (1 <= order_notional <= 25):
+        raise ValueError("PAPER_ORDER_NOTIONAL_USD must be between $1 and $25.")
+    if not math.isfinite(min_signal_pct) or min_signal_pct <= 0:
+        raise ValueError("MIN_SIGNAL_PCT must be a positive percentage value.")
+
+    trading = TradingClient(api_key, secret_key, paper=True)
+    account = trading.get_account()
     print("\n========== ALPACA PAPER ACCOUNT ==========")
-    trading_client = TradingClient(api_key, secret_key, paper=True)
-    account = trading_client.get_account()
     print("Account status:", account.status)
-    print("Trading mode: PAPER (no real-money orders will be sent)")
+    print("Trading mode: PAPER ONLY")
+    print("Paper order execution enabled:", enable_orders)
+    print("Buying power:", account.buying_power)
 
     print("\n========== LOAD EXISTING LINEAR REGRESSION MODEL ==========")
     import linear_regression as lr
-
     print("Selected model:", lr.best_name)
-    print("Selected features:", lr.best_features)
+    print("Features:", lr.best_features)
 
-    # Request completed five-minute bars. Ending at the current five-minute
-    # boundary avoids using a still-forming bar as if it were complete.
+    # Use at least twice the model's final-test MAE as the minimum signal.
+    # This avoids treating predictions smaller than typical model error as trades.
+    model_mae = float(lr.final_metrics["mae"])
+    effective_threshold = max(min_signal_pct, 2.0 * model_mae)
+    print(f"Final-test MAE: {model_mae:.5f} percentage points")
+    print(f"Minimum absolute prediction to consider a BUY: {effective_threshold:.5f}%")
+
     now_utc = pd.Timestamp.now(tz="UTC")
     end_utc = now_utc.floor("5min")
     start_utc = end_utc - pd.Timedelta(days=7)
-
     print("\n========== FETCH RECENT ALPACA MARKET DATA ==========")
-    print("Symbols:", ", ".join(SYMBOLS))
-    print("Feed: IEX")
-    print("Request window:", start_utc, "through", end_utc)
+    print("Symbols:", ", ".join(SYMBOLS), "| Feed: IEX")
 
     data_client = StockHistoricalDataClient(api_key, secret_key)
     request = StockBarsRequest(
@@ -111,83 +125,94 @@ def main() -> None:
         end=end_utc.to_pydatetime(),
         feed=DataFeed.IEX,
     )
-    bar_set = data_client.get_stock_bars(request)
-    bars = bar_set.df
+    bar_frame = data_client.get_stock_bars(request).df
+    if bar_frame is None or bar_frame.empty:
+        raise RuntimeError("Alpaca returned no recent bars; check market-data access and market hours.")
 
-    if bars is None or bars.empty:
-        raise RuntimeError(
-            "Alpaca returned no bars. Check the market-data feed permissions "
-            "and whether recent market data is available."
-        )
-
-    bars = bars.reset_index()
-    bars = bars.rename(columns={"timestamp": "timestamp"})
-    required_columns = ["symbol", "timestamp", "open", "high", "low", "close", "volume"]
-    missing = [column for column in required_columns if column not in bars.columns]
+    bars = bar_frame.reset_index()
+    required = ["symbol", "timestamp", "open", "high", "low", "close", "volume"]
+    missing = [name for name in required if name not in bars.columns]
     if missing:
-        raise RuntimeError(f"Alpaca response is missing columns: {missing}")
-
-    bars = bars[required_columns].copy()
+        raise RuntimeError(f"Alpaca data is missing columns: {missing}")
+    bars = bars[required].copy()
     bars["timestamp"] = pd.to_datetime(bars["timestamp"], utc=True)
-
-    # Match the training model's regular US market-session feature logic.
     ny_time = bars["timestamp"].dt.tz_convert("America/New_York")
-    minutes = ny_time.dt.hour * 60 + ny_time.dt.minute
-    bars = bars[(minutes >= 9 * 60 + 30) & (minutes < 16 * 60)].copy()
-
+    minute_of_day = ny_time.dt.hour * 60 + ny_time.dt.minute
+    bars = bars[(minute_of_day >= 570) & (minute_of_day < 960)].copy()
     if bars.empty:
-        raise RuntimeError(
-            "No regular-session bars were returned in the requested window. "
-            "Try the workflow during US market hours."
-        )
+        raise RuntimeError("No regular-session bars returned. Run during US market hours.")
 
     live = make_live_features(bars)
-    feature_columns = list(lr.best_features)
-    missing_features = [column for column in feature_columns if column not in live.columns]
+    features = list(lr.best_features)
+    missing_features = [name for name in features if name not in live.columns]
     if missing_features:
         raise RuntimeError(f"Live feature engineering is missing: {missing_features}")
+    live = live.dropna(subset=features + ["close"])
+    common = live.groupby("timestamp")["symbol"].nunique()
+    common_times = common[common == len(SYMBOLS)].index
+    if len(common_times) == 0:
+        raise RuntimeError("No synchronized complete bars for all three stocks.")
 
-    live = live.dropna(subset=feature_columns + ["close"])
-    # Use the latest timestamp at which all three symbols have valid features.
-    complete_times = (
-        live.groupby("timestamp")["symbol"].nunique()
-        .loc[lambda counts: counts == len(SYMBOLS)]
-    )
-    if complete_times.empty:
-        raise RuntimeError(
-            "Not enough synchronized recent bars to calculate every model feature "
-            "for AAPL, MSFT, and NVDA. The script needs at least 13 completed "
-            "regular-session bars per stock and matching timestamps."
-        )
-
-    latest_timestamp = complete_times.index.max()
-    latest_rows = live[live["timestamp"] == latest_timestamp].copy()
-    latest_rows = latest_rows.set_index("symbol").loc[SYMBOLS].reset_index()
-
-    predicted_returns = lr.final_model.predict(latest_rows[feature_columns])
-    latest_rows["predicted_return"] = predicted_returns
-    latest_rows["predicted_price"] = latest_rows["close"] * (
-        1 + latest_rows["predicted_return"] / 100
-    )
+    latest_timestamp = common_times.max()
+    latest = live[live["timestamp"] == latest_timestamp].copy()
+    latest = latest.set_index("symbol").loc[SYMBOLS].reset_index()
+    latest["predicted_return"] = lr.final_model.predict(latest[features])
+    latest["predicted_price"] = latest["close"] * (1 + latest["predicted_return"] / 100)
 
     print("\n========== LIVE 15-MINUTE PREDICTIONS ==========")
     print("Latest completed common bar:", latest_timestamp)
-    print("Prediction horizon: 15 minutes (3 five-minute bars)")
-    print("\nNOTE: Predictions are estimates, not guaranteed outcomes.")
-
-    for _, row in latest_rows.iterrows():
+    print("Horizon: 15 minutes (three five-minute bars)")
+    for _, row in latest.iterrows():
+        signal = "BUY CANDIDATE" if row["predicted_return"] >= effective_threshold else "HOLD"
         print(f"\n{row['symbol']}")
-        print(f"  Latest bar close:       ${row['close']:.2f}")
-        print(f"  Predicted return:       {row['predicted_return']:+.5f}%")
-        print(f"  Implied future price:   ${row['predicted_price']:.2f}")
-        direction = "positive estimate" if row["predicted_return"] > 0 else (
-            "negative estimate" if row["predicted_return"] < 0 else "zero estimate"
-        )
-        print(f"  Prediction direction:   {direction}")
+        print(f"  Close:             ${row['close']:.2f}")
+        print(f"  Predicted return:  {row['predicted_return']:+.5f}%")
+        print(f"  Implied price:     ${row['predicted_price']:.2f}")
+        print(f"  Model signal:      {signal}")
 
-    print("\n========== ORDER STATUS ==========")
-    print("Orders submitted: 0")
-    print("This is prediction-only mode. No buy or sell orders were placed.")
+    print("\n========== PAPER ORDER EXECUTION ==========")
+    if not enable_orders:
+        print("Orders disabled. Set ENABLE_PAPER_ORDERS=true to enable paper buys.")
+        return
+
+    # Existing positions and open orders prevent repeated purchases.
+    positions = {p.symbol: p for p in trading.get_all_positions()}
+    open_orders = trading.get_orders(
+        filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=SYMBOLS)
+    )
+    open_symbols = {order.symbol for order in open_orders}
+    submitted = 0
+
+    for _, row in latest.iterrows():
+        symbol = row["symbol"]
+        predicted = float(row["predicted_return"])
+        if predicted < effective_threshold:
+            print(f"{symbol}: HOLD — prediction does not clear the threshold.")
+            continue
+        if symbol in positions:
+            print(f"{symbol}: SKIP — a position already exists ({positions[symbol].qty} shares).")
+            continue
+        if symbol in open_symbols:
+            print(f"{symbol}: SKIP — an open order already exists.")
+            continue
+        if str(account.status).upper().endswith("RESTRICTED"):
+            print(f"{symbol}: SKIP — Alpaca account is restricted.")
+            continue
+
+        order = trading.submit_order(
+            order_data=MarketOrderRequest(
+                symbol=symbol,
+                notional=order_notional,
+                side=OrderSide.BUY,
+                time_in_force=TimeInForce.DAY,
+                client_order_id=f"lrpaper-{symbol}-{latest_timestamp.strftime('%Y%m%d%H%M')}",
+            )
+        )
+        submitted += 1
+        print(f"{symbol}: PAPER BUY submitted — ${order_notional:.2f} notional; order ID {order.id}; status {order.status}.")
+
+    print(f"\nPaper buy orders submitted: {submitted}")
+    print("Safety: paper account only; long-only; no short sales; no automatic sells.")
 
 
 if __name__ == "__main__":

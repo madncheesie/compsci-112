@@ -27,7 +27,7 @@ query = """
 SELECT symbol, ts_utc, open, high, low, close, volume
 FROM bars_5m
 WHERE symbol IN ('AAPL', 'MSFT', 'NVDA')
-  AND ts_utc >= '2024-01-01'
+  AND ts_utc >= '2021-01-01'
   AND ts_utc < '2025-07-01'
 ORDER BY symbol, ts_utc;
 """
@@ -257,53 +257,43 @@ df = df.dropna(
 ).copy()
 
 # ============================================================
-# 6. CHRONOLOGICAL TRAIN / VALIDATION / TEST SPLITS
+# 6. FIXED VALIDATION / TEST PERIODS + TRAINING WINDOWS
 # ============================================================
 
-# Model selection training: January through October 2024.
-fit_train = df[
-    (df["ts_utc"] >= "2024-01-01") &
-    (df["ts_utc"] < "2024-11-01") &
-    (df["future_ts"] < "2024-11-01")
-].copy()
+# Keep these evaluation periods identical for every experiment.
+# Validation: November-December 2024.
+# Final test: January-June 2025 (never used for model/window selection).
+VALIDATION_START = pd.Timestamp("2024-11-01", tz="UTC")
+TEST_START = pd.Timestamp("2025-01-01", tz="UTC")
+TEST_END = pd.Timestamp("2025-07-01", tz="UTC")
+TRAINING_WINDOWS_YEARS = [1, 2, 3, 4]
 
-# Validation: November and December 2024.
 validation = df[
-    (df["ts_utc"] >= "2024-11-01") &
-    (df["ts_utc"] < "2025-01-01") &
-    (df["future_ts"] < "2025-01-01")
+    (df["ts_utc"] >= VALIDATION_START)
+    & (df["ts_utc"] < TEST_START)
+    & (df["future_ts"] < TEST_START)
 ].copy()
 
-# Final model training: all of 2024.
-train = df[
-    (df["ts_utc"] >= "2024-01-01") &
-    (df["ts_utc"] < "2025-01-01") &
-    (df["future_ts"] < "2025-01-01")
-].copy()
-
-# Final test: January through June 2025.
 test = df[
-    (df["ts_utc"] >= "2025-01-01") &
-    (df["ts_utc"] < "2025-07-01") &
-    (df["future_ts"] < "2025-07-01")
+    (df["ts_utc"] >= TEST_START)
+    & (df["ts_utc"] < TEST_END)
+    & (df["future_ts"] < TEST_END)
 ].copy()
 
-if fit_train.empty or validation.empty or train.empty or test.empty:
+if validation.empty or test.empty:
     raise ValueError(
-        "One of the chronological data splits is empty. "
-        "Check the available database dates."
+        "The fixed validation or test period is empty. "
+        "Check the database date coverage."
     )
 
-print("\n========== DATA SPLITS ==========")
-print("Model-selection training rows:", len(fit_train))
+print("\n========== FIXED EVALUATION PERIODS ==========")
+print("Validation:", VALIDATION_START.date(), "through", (TEST_START - pd.Timedelta(days=1)).date())
+print("Final test:", TEST_START.date(), "through", (TEST_END - pd.Timedelta(days=1)).date())
 print("Validation rows:", len(validation))
-print("Final training rows:", len(train))
-print("Final testing rows:", len(test))
-
-print("\nFinal training rows by stock:")
-print(train.groupby("symbol").size())
-
-print("\nTesting rows by stock:")
+print("Final test rows:", len(test))
+print("\nValidation rows by stock:")
+print(validation.groupby("symbol").size())
+print("\nTest rows by stock:")
 print(test.groupby("symbol").size())
 
 # ============================================================
@@ -394,55 +384,218 @@ model_options = [
     ("Ridge", 100.0)
 ]
 
-for feature_name, selected_features in feature_sets.items():
-    X_fit = fit_train[selected_features]
-    y_fit = fit_train[target]
+# Each training window ends immediately before the SAME validation period.
+# Only the start date changes; validation observations never change.
+for window_years in TRAINING_WINDOWS_YEARS:
+    requested_start = VALIDATION_START - pd.DateOffset(years=window_years)
+    window_fit_train = df[
+        (df["ts_utc"] >= requested_start)
+        & (df["ts_utc"] < VALIDATION_START)
+        & (df["future_ts"] < VALIDATION_START)
+    ].copy()
 
-    X_val = validation[selected_features]
-    y_val = validation[target]
+    if window_fit_train.empty:
+        print(f"\nSkipping {window_years}-year window: no training rows available.")
+        continue
 
-    for model_type, alpha in model_options:
-        model = make_model(model_type, alpha)
-        model.fit(X_fit, y_fit)
+    actual_start = window_fit_train["ts_utc"].min()
+    print(
+        f"\n========== {window_years}-YEAR TRAINING WINDOW =========="
+    )
+    print("Requested training start:", requested_start.date())
+    print("Actual training start:", actual_start.date())
+    print("Training rows:", len(window_fit_train))
 
-        predictions = model.predict(X_val)
-        metrics = calculate_metrics(y_val, predictions)
+    for feature_name, selected_features in feature_sets.items():
+        X_fit = window_fit_train[selected_features]
+        y_fit = window_fit_train[target]
 
-        label = model_type
-        if alpha is not None:
-            label += f" (alpha={alpha})"
+        X_val = validation[selected_features]
+        y_val = validation[target]
 
-        candidate_results.append({
-            "feature_name": feature_name,
-            "features": selected_features,
-            "model_name": label,
-            "model_type": model_type,
-            "alpha": alpha,
-            "mae": metrics["mae"],
-            "rmse": metrics["rmse"],
-            "r2": metrics["r2"]
-        })
+        for model_type, alpha in model_options:
+            model = make_model(model_type, alpha)
+            model.fit(X_fit, y_fit)
 
-        print(
-            f"\n{feature_name} | {label}\n"
-            f"Validation MAE: {metrics['mae']:.6f}\n"
-            f"Validation RMSE: {metrics['rmse']:.6f}\n"
-            f"Validation R-squared: {metrics['r2']:.6f}"
-        )
+            predictions = model.predict(X_val)
+            metrics = calculate_metrics(y_val, predictions)
 
-# Select the lowest validation MAE.
+            label = model_type
+            if alpha is not None:
+                label += f" (alpha={alpha})"
+
+            candidate_results.append({
+                "training_years": window_years,
+                "requested_start": requested_start,
+                "actual_start": actual_start,
+                "training_rows": len(window_fit_train),
+                "feature_name": feature_name,
+                "features": selected_features,
+                "model_name": label,
+                "model_type": model_type,
+                "alpha": alpha,
+                "mae": metrics["mae"],
+                "rmse": metrics["rmse"],
+                "r2": metrics["r2"]
+            })
+
+            print(
+                f"{feature_name} | {label}\n"
+                f"Validation MAE: {metrics['mae']:.6f} | "
+                f"RMSE: {metrics['rmse']:.6f} | "
+                f"R-squared: {metrics['r2']:.6f}"
+            )
+
+if not candidate_results:
+    raise ValueError(
+        "No training-window experiments could run. "
+        "Check the database date coverage."
+    )
+
+# Show the best feature/model configuration inside each requested window.
+print("\n========== BEST RESULT BY TRAINING WINDOW ==========")
+for window_years in TRAINING_WINDOWS_YEARS:
+    window_candidates = [
+        result for result in candidate_results
+        if result["training_years"] == window_years
+    ]
+    if not window_candidates:
+        print(f"{window_years}-year window: unavailable")
+        continue
+
+    window_best_mae = min(window_candidates, key=lambda result: result["mae"])
+    window_best_r2 = max(window_candidates, key=lambda result: result["r2"])
+    available_years = (
+        VALIDATION_START - window_best_mae["actual_start"]
+    ).days / 365.25
+    coverage_note = ""
+    if available_years + 0.05 < window_years:
+        coverage_note = f" | only {available_years:.2f} years actually available"
+
+    print(f"\n{window_years}-year request{coverage_note}")
+    print(
+        f"  Best MAE: {window_best_mae['mae']:.6f} | "
+        f"R² {window_best_mae['r2']:.6f} | "
+        f"{window_best_mae['feature_name']} | {window_best_mae['model_name']}"
+    )
+    print(
+        f"  Best R²:  {window_best_r2['r2']:.6f} | "
+        f"MAE {window_best_r2['mae']:.6f} | "
+        f"{window_best_r2['feature_name']} | {window_best_r2['model_name']}"
+    )
+    print("  Training rows:", window_best_mae["training_rows"])
+
+# Evaluate each window's validation-selected (lowest validation MAE) model
+# on the SAME untouched final test period. This directly compares how the
+# training-window length generalizes without using test results for selection.
+print("\n========== HELD-OUT TEST COMPARISON BY TRAINING WINDOW ==========")
+print("Each window's model/configuration is selected using validation MAE only.")
+print("The final test period is identical for every window.")
+window_test_results = []
+
+for window_years in TRAINING_WINDOWS_YEARS:
+    window_candidates = [
+        result for result in candidate_results
+        if result["training_years"] == window_years
+    ]
+    if not window_candidates:
+        print(f"{window_years}-year window: unavailable")
+        continue
+
+    window_best = min(window_candidates, key=lambda result: result["mae"])
+    window_final_start = TEST_START - pd.DateOffset(years=window_years)
+    window_final_train = df[
+        (df["ts_utc"] >= window_final_start)
+        & (df["ts_utc"] < TEST_START)
+        & (df["future_ts"] < TEST_START)
+    ].copy()
+
+    if window_final_train.empty:
+        print(f"{window_years}-year window: no final training rows")
+        continue
+
+    window_model = make_model(
+        window_best["model_type"], window_best["alpha"]
+    )
+    window_model.fit(
+        window_final_train[window_best["features"]],
+        window_final_train[target]
+    )
+    window_test_predictions = window_model.predict(
+        test[window_best["features"]]
+    )
+    window_test_metrics = calculate_metrics(
+        test[target], window_test_predictions
+    )
+
+    window_test_results.append({
+        "training_years": window_years,
+        "validation_mae": window_best["mae"],
+        "test_mae": window_test_metrics["mae"],
+        "test_rmse": window_test_metrics["rmse"],
+        "test_r2": window_test_metrics["r2"],
+        "training_rows": len(window_final_train),
+        "actual_start": window_final_train["ts_utc"].min(),
+        "configuration": (
+            window_best["feature_name"] + " | " + window_best["model_name"]
+        ),
+    })
+
+    print(
+        f"{window_years}-year request | rows {len(window_final_train)} | "
+        f"Validation MAE {window_best['mae']:.6f} | "
+        f"Test MAE {window_test_metrics['mae']:.6f} | "
+        f"Test RMSE {window_test_metrics['rmse']:.6f} | "
+        f"Test R² {window_test_metrics['r2']:.6f} | "
+        f"{window_best['feature_name']} | {window_best['model_name']}"
+    )
+
+# Select the best overall configuration using validation MAE only.
+# Do not select a window based on the held-out test comparison above.
 best_result = min(
     candidate_results,
     key=lambda result: result["mae"]
 )
 
+selected_training_years = best_result["training_years"]
+selected_fit_start = VALIDATION_START - pd.DateOffset(
+    years=selected_training_years
+)
+fit_train = df[
+    (df["ts_utc"] >= selected_fit_start)
+    & (df["ts_utc"] < VALIDATION_START)
+    & (df["future_ts"] < VALIDATION_START)
+].copy()
+
+# Refit the selected configuration through the end of the validation period
+# for final testing. Keep the final test dates fixed across all experiments.
+final_train_start = TEST_START - pd.DateOffset(
+    years=selected_training_years
+)
+train = df[
+    (df["ts_utc"] >= final_train_start)
+    & (df["ts_utc"] < TEST_START)
+    & (df["future_ts"] < TEST_START)
+].copy()
+
+if fit_train.empty or train.empty:
+    raise ValueError("Selected training window produced an empty training split.")
+
 best_features = best_result["features"]
 best_name = (
-    best_result["feature_name"] + " | " +
-    best_result["model_name"]
+    f"{selected_training_years}-year window | "
+    + best_result["feature_name"] + " | "
+    + best_result["model_name"]
 )
 
-print("\n========== SELECTED MODEL ==========")
+print("\n========== SELECTED MODEL AND TRAINING WINDOW ==========")
+print("Selected training window:", selected_training_years, "years")
+print("Model-selection training start:", fit_train["ts_utc"].min())
+print("Model-selection training rows:", len(fit_train))
+print("Final training start:", train["ts_utc"].min())
+print("Final training rows:", len(train))
+print("Validation rows:", len(validation))
+print("Final testing rows:", len(test))
 print("Selected configuration:", best_name)
 print("Selected features:", best_features)
 print("Validation MAE:", best_result["mae"])
@@ -543,7 +696,7 @@ else:
     print("Selection basis: highest mean actual validation return among eligible thresholds.")
 
 # ============================================================
-# 10. TRAIN FINAL MODEL ON ALL 2024 DATA
+# 10. TRAIN FINAL MODEL USING THE SELECTED HISTORICAL WINDOW
 # ============================================================
 
 X_train = train[best_features]

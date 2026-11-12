@@ -10,6 +10,10 @@ from sklearn.metrics import (
     r2_score
 )
 
+# Thresholds are in percentage points, matching future_return.
+THRESHOLD_GRID_PCT = [0.005, 0.010, 0.020, 0.025, 0.050, 0.075]
+MIN_VALIDATION_SIGNALS = 30
+
 # ============================================================
 # 1. CONNECT TO DATABASE
 # ============================================================
@@ -450,7 +454,96 @@ else:
     print("Validation result: DOES NOT beat zero-return baseline")
 
 # ============================================================
-# 9. TRAIN FINAL MODEL ON ALL 2024 DATA
+# 9. SELECT A LONG-ONLY SIGNAL THRESHOLD ON VALIDATION DATA
+# ============================================================
+
+# IMPORTANT: Threshold selection uses November-December 2024 only.
+# The final January-June 2025 test set is not used to choose a threshold.
+validation_model = make_model(
+    best_result["model_type"],
+    best_result["alpha"]
+)
+validation_model.fit(
+    fit_train[best_features],
+    fit_train[target]
+)
+validation_predictions = validation_model.predict(validation[best_features])
+
+validation_threshold_results = []
+for threshold in THRESHOLD_GRID_PCT:
+    # This project currently evaluates long-only BUY signals.
+    signal_mask = validation_predictions >= threshold
+    signal_count = int(signal_mask.sum())
+
+    if signal_count:
+        actual_signal_returns = validation.loc[signal_mask, target].to_numpy()
+        hit_rate = float((actual_signal_returns > 0).mean() * 100)
+        mean_return = float(actual_signal_returns.mean())
+        median_return = float(np.median(actual_signal_returns))
+        total_return_points = float(actual_signal_returns.sum())
+    else:
+        hit_rate = float("nan")
+        mean_return = float("nan")
+        median_return = float("nan")
+        total_return_points = 0.0
+
+    validation_threshold_results.append({
+        "threshold_pct": threshold,
+        "signals": signal_count,
+        "hit_rate_pct": hit_rate,
+        "mean_actual_return_pct": mean_return,
+        "median_actual_return_pct": median_return,
+        "sum_actual_returns_pct_points": total_return_points,
+    })
+
+# Choose a threshold only if validation shows at least the minimum number
+# of signals AND a positive average forward return. Among eligible choices,
+# select the threshold with the highest average forward return.
+eligible_thresholds = [
+    result for result in validation_threshold_results
+    if result["signals"] >= MIN_VALIDATION_SIGNALS
+    and np.isfinite(result["mean_actual_return_pct"])
+    and result["mean_actual_return_pct"] > 0
+]
+
+if eligible_thresholds:
+    selected_threshold_result = max(
+        eligible_thresholds,
+        key=lambda result: result["mean_actual_return_pct"]
+    )
+    selected_signal_threshold_pct = float(
+        selected_threshold_result["threshold_pct"]
+    )
+else:
+    selected_threshold_result = None
+    selected_signal_threshold_pct = None
+
+print("\n========== VALIDATION THRESHOLD COMPARISON ==========")
+print("Threshold units: predicted return in percentage points")
+print("Minimum validation signals required:", MIN_VALIDATION_SIGNALS)
+print("Only positive predictions are evaluated as long-only BUY signals.")
+print("\nThreshold | Signals | Hit rate | Mean actual 15m return | Median actual return")
+for result in validation_threshold_results:
+    if result["signals"]:
+        print(
+            f"{result['threshold_pct']:.3f}% | "
+            f"{result['signals']} | "
+            f"{result['hit_rate_pct']:.2f}% | "
+            f"{result['mean_actual_return_pct']:+.5f}% | "
+            f"{result['median_actual_return_pct']:+.5f}%"
+        )
+    else:
+        print(f"{result['threshold_pct']:.3f}% | 0 | n/a | n/a | n/a")
+
+if selected_signal_threshold_pct is None:
+    print("\nVALIDATION DECISION: No threshold qualifies.")
+    print("Reason: No tested threshold had both enough signals and a positive average return.")
+else:
+    print("\nSELECTED SIGNAL THRESHOLD:", f"{selected_signal_threshold_pct:.3f}%")
+    print("Selection basis: highest mean actual validation return among eligible thresholds.")
+
+# ============================================================
+# 10. TRAIN FINAL MODEL ON ALL 2024 DATA
 # ============================================================
 
 X_train = train[best_features]
@@ -514,6 +607,77 @@ direction_accuracy = (
 ).mean() * 100
 
 print("Direction accuracy:", f"{direction_accuracy:.2f}%")
+
+# ============================================================
+# 12. EVALUATE THE VALIDATION-SELECTED THRESHOLD ON HELD-OUT TEST
+# ============================================================
+
+# This is a one-time, out-of-sample evaluation. Do not change the threshold
+# based on these test results; doing so would leak test-set information.
+print("\n========== HELD-OUT TEST THRESHOLD EVALUATION ==========")
+print("Selected from validation:", selected_signal_threshold_pct)
+print("Continuous-prediction R-squared (unchanged by threshold):", final_metrics["r2"])
+
+if selected_signal_threshold_pct is None:
+    test_threshold_result = None
+    print("No threshold was selected, so no test BUY signals are evaluated.")
+else:
+    test_signal_mask = test_predictions >= selected_signal_threshold_pct
+    test_signal_count = int(test_signal_mask.sum())
+    if test_signal_count:
+        test_signal_actual = y_test.to_numpy()[test_signal_mask]
+        test_hit_rate = float((test_signal_actual > 0).mean() * 100)
+        test_mean_return = float(test_signal_actual.mean())
+        test_median_return = float(np.median(test_signal_actual))
+        test_sum_return_points = float(test_signal_actual.sum())
+    else:
+        test_hit_rate = float("nan")
+        test_mean_return = float("nan")
+        test_median_return = float("nan")
+        test_sum_return_points = 0.0
+
+    test_threshold_result = {
+        "threshold_pct": selected_signal_threshold_pct,
+        "signals": test_signal_count,
+        "hit_rate_pct": test_hit_rate,
+        "mean_actual_return_pct": test_mean_return,
+        "median_actual_return_pct": test_median_return,
+        "sum_actual_returns_pct_points": test_sum_return_points,
+    }
+    print("Test BUY signals:", test_signal_count)
+    if test_signal_count:
+        print("Test direction hit rate:", f"{test_hit_rate:.2f}%")
+        print("Mean actual 15-minute return:", f"{test_mean_return:+.5f}%")
+        print("Median actual 15-minute return:", f"{test_median_return:+.5f}%")
+        print("Sum of signal returns (NOT portfolio return):", f"{test_sum_return_points:+.5f} percentage points")
+    else:
+        print("No held-out test predictions crossed the selected threshold.")
+
+    print("\nHeld-out test BUY signal breakdown by stock:")
+    test_results_frame = test[["symbol", target]].copy()
+    test_results_frame["predicted_return"] = test_predictions
+    test_results_frame["buy_signal"] = (
+        test_results_frame["predicted_return"] >= selected_signal_threshold_pct
+    )
+    for symbol in ["AAPL", "MSFT", "NVDA"]:
+        stock_signals = test_results_frame[
+            (test_results_frame["symbol"] == symbol)
+            & test_results_frame["buy_signal"]
+        ]
+        count = len(stock_signals)
+        if count:
+            hit_rate = (stock_signals[target] > 0).mean() * 100
+            average_return = stock_signals[target].mean()
+            print(
+                f"{symbol}: {count} signals | "
+                f"hit rate {hit_rate:.2f}% | "
+                f"mean actual return {average_return:+.5f}%"
+            )
+        else:
+            print(f"{symbol}: 0 signals")
+
+print("\nNOTE: Signal observations overlap in time; summed returns are not a portfolio return.")
+print("NOTE: This analysis excludes transaction costs, spread, slippage, and order execution.")
 
 # ============================================================
 # 11. DISPLAY COEFFICIENTS
@@ -581,4 +745,13 @@ for symbol in ["AAPL", "MSFT", "NVDA"]:
 # These names are intentionally preserved because dashboard.py
 # imports them directly from this module:
 # lr.test, lr.final_model, lr.best_features, lr.best_name.
+# Public values consumed by alpaca_paper.py and dashboard.py.
+# Threshold is validation-selected; final test data is never used to set it.
+selected_threshold_pct = selected_signal_threshold_pct
+threshold_selection_source = "November-December 2024 validation set"
+
+print("\n========== EXPORTS FOR OTHER PROJECT FILES ==========")
+print("selected_signal_threshold_pct:", selected_signal_threshold_pct)
+print("final_metrics:", final_metrics)
+
 print("\n========== END OF LINEAR REGRESSION PROGRAM ==========")

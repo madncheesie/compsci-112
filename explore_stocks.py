@@ -1,10 +1,4 @@
 
-"""IB Computer Science SL2 — Stock database exploration and linear regression.
-
-Connect to the classroom NAS in PowerShell before running this script.
-The classroom database is read-only.
-"""
-
 import sqlite3
 import pandas as pd
 import numpy as np
@@ -51,24 +45,47 @@ def train_regression_model(conn):
 
     df = pd.read_sql_query(sql, conn)
 
-    # Prepare timestamps and sort records
     df["ts_utc"] = pd.to_datetime(df["ts_utc"], utc=True)
     df = df.sort_values(["symbol", "ts_utc"]).copy()
 
-    # Calculate recent percentage return
-    df["previous_time"] = df.groupby("symbol")["ts_utc"].shift(1)
-    df["recent_return"] = (
-        df.groupby("symbol")["close"].pct_change() * 100
+    # Group by stock and trading date
+    df["session_date"] = df["ts_utc"].dt.date
+    groups = df.groupby(["symbol", "session_date"], sort=False)
+
+    # Calculate returns
+    df["previous_time"] = groups["ts_utc"].shift(1)
+    df["recent_return"] = groups["close"].pct_change() * 100
+
+    df["return_3bar"] = groups["close"].pct_change(3) * 100
+    df["return_6bar"] = groups["close"].pct_change(6) * 100
+    df["return_12bar"] = groups["close"].pct_change(12) * 100
+
+    # Calculate price range and volatility
+    df["high_low_range"] = (
+        (df["high"] - df["low"]) / df["close"]
+    ) * 100
+
+    df["volatility_12bar"] = (
+        groups["recent_return"]
+        .rolling(12)
+        .std()
+        .reset_index(level=[0, 1], drop=True)
     )
 
-    # Calculate high-low range
-    df["high_low_range"] = df["high"] - df["low"]
+    # Calculate relative trading volume
+    df["average_volume"] = (
+        groups["volume"]
+        .rolling(12)
+        .mean()
+        .reset_index(level=[0, 1], drop=True)
+    )
+
+    df["volume_ratio"] = df["volume"] / df["average_volume"]
 
     # Find closing price 15 minutes ahead
-    df["future_time"] = df.groupby("symbol")["ts_utc"].shift(-3)
-    df["future_close"] = df.groupby("symbol")["close"].shift(-3)
+    df["future_time"] = groups["ts_utc"].shift(-3)
+    df["future_close"] = groups["close"].shift(-3)
 
-    # Check that the bars are exactly five minutes apart
     valid_previous = (
         df["ts_utc"] - df["previous_time"]
         == pd.Timedelta(minutes=5)
@@ -87,34 +104,32 @@ def train_regression_model(conn):
     df.loc[~valid_previous, "recent_return"] = np.nan
     df.loc[~valid_future, "future_return"] = np.nan
 
+    features = [
+        "recent_return",
+        "return_3bar",
+        "return_6bar",
+        "return_12bar",
+        "high_low_range",
+        "volatility_12bar",
+        "volume_ratio"
+    ]
+
     df = df.dropna(
-        subset=[
-            "recent_return",
-            "high_low_range",
-            "future_return",
-            "volume",
-            "close"
-        ]
+        subset=features + ["future_return"]
     )
 
     # Separate training and testing data
-train = df[
-    (df["ts_utc"] >= "2024-01-01") &
-    (df["ts_utc"] < "2025-01-01") &
-    (df["future_ts"] < "2025-01-01")
-].copy()
+    train = df[
+        (df["ts_utc"] >= "2024-01-01") &
+        (df["ts_utc"] < "2025-01-01") &
+        (df["future_time"] < "2025-01-01")
+    ].copy()
 
-test = df[
-    (df["ts_utc"] >= "2025-01-01") &
-    (df["ts_utc"] < "2025-07-01") &
-    (df["future_ts"] < "2025-07-01")
-].copy()
-features = [
-        "close",
-        "recent_return",
-        "high_low_range",
-        "volume"
-    ]
+    test = df[
+        (df["ts_utc"] >= "2025-01-01") &
+        (df["ts_utc"] < "2025-07-01") &
+        (df["future_time"] < "2025-07-01")
+    ].copy()
 
     X_train = train[features]
     y_train = train["future_return"]
@@ -152,8 +167,8 @@ features = [
     print("Intercept:", model.intercept_)
 
 
-    def main():
-      if not DB_PATH.is_file():
+def main():
+    if not DB_PATH.is_file():
         raise FileNotFoundError(
             f"Cannot see {DB_PATH}. Connect to the NAS using the CS-Students "
             "account in PowerShell first."
@@ -163,25 +178,25 @@ features = [
     with sqlite3.connect(DB_URI, uri=True) as conn:
         conn.execute("PRAGMA query_only = ON")
 
-        # 1. What tables are available?
+        # 1. Database tables
         query(conn, "Database tables", """
             SELECT name FROM sqlite_master
             WHERE type = 'table'
             ORDER BY name
         """)
 
-        # 2. What columns does bars_5m contain?
+        # 2. Column names and types
         query(conn, "bars_5m column names and types",
               "PRAGMA table_info(bars_5m)")
 
-        # 3. What stocks are available?
+        # 3. Available stocks
         query(conn, "Available stock symbols", """
             SELECT DISTINCT symbol
             FROM bars_5m
             ORDER BY symbol
         """)
 
-        # 4. How much historical data does each stock have?
+        # 4. Historical data
         query(conn, "History available by stock", """
             SELECT symbol,
                    COUNT(*) AS bar_count,
@@ -192,7 +207,7 @@ features = [
             ORDER BY bar_count DESC
         """)
 
-        # 5. Preview recent five-minute bars
+        # 5. Preview recent bars
         query(conn, f"Recent five-minute bars for {STOCK_TO_EXPLORE}", """
             SELECT symbol, ts_utc, open, high, low, close, volume
             FROM bars_5m
@@ -201,7 +216,7 @@ features = [
             LIMIT ?
         """, (STOCK_TO_EXPLORE, PREVIEW_ROWS))
 
-        # 6. Explore a chosen date range
+        # 6. Explore chosen date range
         query(conn, f"{STOCK_TO_EXPLORE}: chosen date range", """
             SELECT symbol, ts_utc, open, high, low, close, volume
             FROM bars_5m
@@ -212,7 +227,7 @@ features = [
             LIMIT ?
         """, (STOCK_TO_EXPLORE, START_DATE, END_DATE, PREVIEW_ROWS))
 
-        # 7. Compare price range and trading volume
+        # 7. Compare price range and volume
         query(conn, f"{STOCK_TO_EXPLORE}: period summary", """
             SELECT symbol,
                    COUNT(*) AS bar_count,
@@ -228,11 +243,11 @@ features = [
             GROUP BY symbol
         """, (STOCK_TO_EXPLORE, START_DATE, END_DATE))
 
-        # 8. Train and evaluate linear regression
+        # 8. Train regression model
         train_regression_model(conn)
 
     print("\nExploration and model training complete.")
 
 
-    if __name__ == "__main__":
-      main()
+if __name__ == "__main__":
+    main()

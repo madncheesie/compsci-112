@@ -40,9 +40,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+   
       - name: Run existing regression model
         if: steps.schedule.outputs.run_model == 'true' || github.event_name == 'workflow_dispatch'
         env:
           APCA_API_KEY_ID: ${{ secrets.APCA_API_KEY_ID }}
           APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
+          ENABLE_PAPER_ORDERS: "true"
+          PAPER_ORDER_NOTIONAL_USD: "10"
+          MIN_SIGNAL_PCT: "0.25"
         run: python -u alpaca_paper.py

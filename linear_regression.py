@@ -2,14 +2,22 @@ import sqlite3
 import pandas as pd
 import numpy as np
 
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.pipeline import Pipeline
 from sklearn.linear_model import LinearRegression, Ridge
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import (
+from sklearn.metrics import(
     mean_absolute_error,
     mean_squared_error,
     r2_score
+    
 )
-
+def calculate_metrics(actual, predicted):
+    return {
+        "mae": mean_absolute_error(actual, predicted),
+        "rmse": np.sqrt(mean_squared_error(actual, predicted)),
+        "r2": r2_score(actual, predicted)
+    }
 # Thresholds are in percentage points, matching future_return.
 THRESHOLD_GRID_PCT = [0.005, 0.010, 0.020, 0.025, 0.050, 0.075]
 MIN_VALIDATION_SIGNALS = 30
@@ -339,23 +347,25 @@ class StandardizedRidge:
 
 
 def make_model(model_type, alpha=None):
+
     if model_type == "Linear Regression":
         return LinearRegression()
 
     if model_type == "Ridge":
         return StandardizedRidge(alpha=alpha)
 
+    if model_type == "K-NN":
+        return Pipeline([
+            ("scaler", StandardScaler()),
+            ("knn", KNeighborsRegressor(
+                n_neighbors=int(alpha),
+                weights="distance",
+                metric="minkowski",
+                p=2
+            ))
+        ])
+
     raise ValueError(f"Unknown model type: {model_type}")
-
-
-def calculate_metrics(actual, predicted):
-    return {
-        "mae": mean_absolute_error(actual, predicted),
-        "rmse": np.sqrt(mean_squared_error(actual, predicted)),
-        "r2": r2_score(actual, predicted)
-    }
-
-
 # ============================================================
 # 8. COMPARE FEATURE SETS AND LINEAR MODEL TYPES
 # ============================================================
@@ -378,10 +388,17 @@ candidate_results = []
 # Test ordinary linear regression and several Ridge strengths.
 model_options = [
     ("Linear Regression", None),
+
     ("Ridge", 0.1),
     ("Ridge", 1.0),
     ("Ridge", 10.0),
-    ("Ridge", 100.0)
+    ("Ridge", 100.0),
+
+    ("K-NN", 5),
+    ("K-NN", 10),
+    ("K-NN", 20),
+    ("K-NN", 30),
+    ("K-NN", 50)
 ]
 
 # Each training window ends immediately before the SAME validation period.
@@ -421,8 +438,11 @@ for window_years in TRAINING_WINDOWS_YEARS:
             metrics = calculate_metrics(y_val, predictions)
 
             label = model_type
-            if alpha is not None:
+            if model_type == "Ridge":
                 label += f" (alpha={alpha})"
+
+            elif model_type == "K-NN": 
+                  label += f" (k={alpha})"
 
             candidate_results.append({
                 "training_years": window_years,
@@ -710,7 +730,64 @@ final_model = make_model(
     best_result["alpha"]
 )
 final_model.fit(X_train, y_train)
+# ============================================================
+# TRAIN SEPARATE MODELS FOR DASHBOARD SELECTION
+# ============================================================
 
+def train_dashboard_model(model_type):
+
+    # Find the best configuration for this model type
+    candidates = [
+        result for result in candidate_results
+        if result["model_type"] == model_type
+    ]
+
+    if not candidates:
+        raise ValueError(f"No {model_type} model was trained.")
+
+    best_candidate = min(
+        candidates,
+        key=lambda result: result["mae"]
+    )
+
+    # Use the training window selected for this model
+    model_start = TEST_START - pd.DateOffset(
+        years=best_candidate["training_years"]
+    )
+
+    model_train = df[
+        (df["ts_utc"] >= model_start)
+        & (df["ts_utc"] < TEST_START)
+        & (df["future_ts"] < TEST_START)
+    ].copy()
+
+    features = best_candidate["features"]
+
+    model = make_model(
+        best_candidate["model_type"],
+        best_candidate["alpha"]
+    )
+
+    model.fit(
+        model_train[features],
+        model_train[target]
+    )
+
+    return model, features
+
+
+# Train both models independently
+linear_model, linear_features = train_dashboard_model(
+    "Linear Regression"
+)
+
+knn_model, knn_features = train_dashboard_model(
+    "K-NN"
+)
+
+print("\nDashboard models successfully trained:")
+print("Linear Regression features:", linear_features)
+print("K-NN features:", knn_features)
 # Dashboard-compatible test predictions.
 test_predictions = final_model.predict(X_test)
 
@@ -838,10 +915,16 @@ print("NOTE: This analysis excludes transaction costs, spread, slippage, and ord
 
 print("\n========== MODEL COEFFICIENTS ==========")
 
-for feature, coefficient in zip(best_features, final_model.coef_):
-    print(f"{feature}: {coefficient:.10f}")
+if hasattr(final_model, "coef_"):
 
-print("Intercept:", final_model.intercept_)
+    for feature, coefficient in zip(best_features, final_model.coef_):
+        print(f"{feature}: {coefficient:.10f}")
+
+    print("Intercept:", final_model.intercept_)
+
+else:
+    print("K-NN does not use traditional regression coefficients.")
+    print("Selected K:", best_result["alpha"])
 
 # ============================================================
 # 12. ACTUAL VS PREDICTED EXAMPLES

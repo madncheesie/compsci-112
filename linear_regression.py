@@ -19,7 +19,16 @@ def calculate_metrics(actual, predicted):
         "r2": r2_score(actual, predicted)
     }
 # Thresholds are in percentage points, matching future_return.
-THRESHOLD_GRID_PCT = [0.005, 0.010, 0.020, 0.025, 0.050, 0.075]
+THRESHOLD_GRID_PCT = [
+    0.001,
+    0.0025,
+    0.005,
+    0.010,
+    0.020,
+    0.025,
+    0.050,
+    0.075
+]
 MIN_VALIDATION_SIGNALS = 30
 
 # ============================================================
@@ -570,10 +579,21 @@ for window_years in TRAINING_WINDOWS_YEARS:
         f"{window_best['feature_name']} | {window_best['model_name']}"
     )
 
-# Select the best overall configuration using validation MAE only.
-# Do not select a window based on the held-out test comparison above.
+
+# ALWAYS select K-NN for the production prediction model.
+# Compare K values, feature sets, and training windows,
+# but NEVER allow Linear Regression or Ridge to be selected.
+
+knn_candidates = [
+    result for result in candidate_results
+    if result["model_type"] == "K-NN"
+]
+
+if not knn_candidates:
+    raise ValueError("No K-NN candidates were trained.")
+
 best_result = min(
-    candidate_results,
+    knn_candidates,
     key=lambda result: result["mae"]
 )
 

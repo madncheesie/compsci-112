@@ -38,8 +38,8 @@ def train_regression_model(conn):
         SELECT symbol, ts_utc, open, high, low, close, volume
         FROM bars_5m
         WHERE symbol IN ('AAPL', 'MSFT', 'NVDA')
-          AND ts_utc >= '2024-01-01'
-          AND ts_utc < '2025-07-01'
+AND ts_utc >= '2022-03-01'
+AND ts_utc < '2026-07-23'
         ORDER BY symbol, ts_utc
     """
 
@@ -120,9 +120,9 @@ def train_regression_model(conn):
 
     # Separate training and testing data
     train = df[
-        (df["ts_utc"] >= "2024-01-01") &
-        (df["ts_utc"] < "2025-01-01") &
-        (df["future_time"] < "2025-01-01")
+        (df["ts_utc"] >= "2022-03-01") &
+        (df["ts_utc"] < "2023-03-01") &
+        (df["future_time"] < "2023-03-01")
     ].copy()
 
     test = df[

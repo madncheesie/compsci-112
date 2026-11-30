@@ -34,9 +34,9 @@ try:
     query = """
         SELECT symbol, ts_utc, open, high, low, close, volume
         FROM bars_5m
-        WHERE symbol IN ('AAPL', 'MSFT', 'NVDA')
-          AND ts_utc >= '2024-01-01'
-          AND ts_utc < '2025-07-01'
+  WHERE symbol IN ('AAPL', 'MSFT', 'NVDA')
+  AND ts_utc >= '2022-03-01'
+  AND ts_utc < '2026-07-23'
         ORDER BY symbol, ts_utc
     """
 

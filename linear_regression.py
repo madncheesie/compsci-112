@@ -44,8 +44,7 @@ query = """
 SELECT symbol, ts_utc, open, high, low, close, volume
 FROM bars_5m
 WHERE symbol IN ('AAPL', 'MSFT', 'NVDA')
-  AND ts_utc >= '2021-01-01'
-  AND ts_utc < '2025-07-01'
+  AND ts_utc >= '2022-03-01'
 ORDER BY symbol, ts_utc;
 """
 
@@ -273,16 +272,16 @@ df = df.dropna(
     subset=all_candidate_features + [target, "future_ts"]
 ).copy()
 
-# ============================================================
-# 6. FIXED VALIDATION / TEST PERIODS + TRAINING WINDOWS
-# ============================================================
+# The most recent row with a complete 15-minute target determines the
+# rolling evaluation endpoint. This automatically advances as the database
+# receives newer records.
+LATEST_LABELED_TIMESTAMP = df["ts_utc"].max()
+TEST_END = LATEST_LABELED_TIMESTAMP.normalize() + pd.Timedelta(days=1)
 
-# Keep these evaluation periods identical for every experiment.
-# Validation: November-December 2024.
-# Final test: January-June 2025 (never used for model/window selection).
-VALIDATION_START = pd.Timestamp("2024-11-01", tz="UTC")
-TEST_START = pd.Timestamp("2025-01-01", tz="UTC")
-TEST_END = pd.Timestamp("2025-07-01", tz="UTC")
+# Use the most recent 3 months for validation and the preceding 6 months
+# for a fully held-out test. The test set is never used for model selection.
+TEST_START = TEST_END - pd.DateOffset(months=6)
+VALIDATION_START = TEST_START - pd.DateOffset(months=3)
 TRAINING_WINDOWS_YEARS = [1, 2, 3, 4]
 
 validation = df[
@@ -770,15 +769,14 @@ def train_dashboard_model(model_type):
         key=lambda result: result["mae"]
     )
 
-    # Use the training window selected for this model
-    model_start = TEST_START - pd.DateOffset(
+    # For dashboard/current predictions, refit through the latest
+    # labeled observations using the candidate's selected window length.
+    model_start = LATEST_LABELED_TIMESTAMP - pd.DateOffset(
         years=best_candidate["training_years"]
     )
 
     model_train = df[
-        (df["ts_utc"] >= model_start)
-        & (df["ts_utc"] < TEST_START)
-        & (df["future_ts"] < TEST_START)
+        df["ts_utc"] >= model_start
     ].copy()
 
     features = best_candidate["features"]
@@ -995,6 +993,38 @@ for symbol in ["AAPL", "MSFT", "NVDA"]:
     print("Direction accuracy:", f"{stock_direction:.2f}%")
 
 # ============================================================
+# 14. REFIT THE SELECTED K-NN MODEL FOR CURRENT PREDICTIONS
+# ============================================================
+
+# Historical test metrics above are calculated before this refit.
+# The exported final_model is trained through the latest available
+# labeled data, using the training-window length selected on validation.
+production_start = LATEST_LABELED_TIMESTAMP - pd.DateOffset(
+    years=selected_training_years
+)
+production_train = df[
+    df["ts_utc"] >= production_start
+].copy()
+
+if production_train.empty:
+    raise ValueError("Production training set is empty.")
+
+final_model = make_model(
+    best_result["model_type"],
+    best_result["alpha"]
+)
+final_model.fit(
+    production_train[best_features],
+    production_train[target]
+)
+
+print("\\n========== PRODUCTION MODEL REFIT ==========")
+print("Production training start:", production_train["ts_utc"].min())
+print("Production training end:", production_train["ts_utc"].max())
+print("Production training rows:", len(production_train))
+print("Production model:", best_name)
+
+# ============================================================
 # 14. DASHBOARD-COMPATIBLE OUTPUTS
 # ============================================================
 
@@ -1004,7 +1034,10 @@ for symbol in ["AAPL", "MSFT", "NVDA"]:
 # Public values consumed by alpaca_paper.py and dashboard.py.
 # Threshold is validation-selected; final test data is never used to set it.
 selected_threshold_pct = selected_signal_threshold_pct
-threshold_selection_source = "November-December 2024 validation set"
+threshold_selection_source = (
+    f"{VALIDATION_START.date()} through "
+    f"{(TEST_START - pd.Timedelta(days=1)).date()} validation set"
+)
 
 print("\n========== EXPORTS FOR OTHER PROJECT FILES ==========")
 print("selected_signal_threshold_pct:", selected_signal_threshold_pct)

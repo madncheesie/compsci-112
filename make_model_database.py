@@ -1,4 +1,4 @@
-
+import os
 import sqlite3
 from pathlib import Path
 
@@ -6,6 +6,9 @@ SOURCE_URI = (
     "file:////192.168.1.95/CS-CLASSROOM/"
     "intraday_5m.sqlite?mode=ro&immutable=1"
 )
+
+START_DATE = os.getenv("EXTRACT_START", "2022-03-01")
+END_DATE = os.getenv("EXTRACT_END")  # optional; leave unset to take everything
 
 OUTPUT = Path(__file__).resolve().parent / "data" / "model_stocks.sqlite"
 OUTPUT.parent.mkdir(exist_ok=True)
@@ -34,13 +37,18 @@ try:
     query = """
         SELECT symbol, ts_utc, open, high, low, close, volume
         FROM bars_5m
-  WHERE symbol IN ('AAPL', 'MSFT', 'NVDA')
-  AND ts_utc >= '2022-03-01'
-  AND ts_utc < '2026-07-23'
-        ORDER BY symbol, ts_utc
+        WHERE symbol IN ('AAPL', 'MSFT', 'NVDA')
+          AND ts_utc >= ?
     """
+    params = [START_DATE]
 
-    cursor = source.execute(query)
+    if END_DATE:
+        query += " AND ts_utc < ?"
+        params.append(END_DATE)
+
+    query += " ORDER BY symbol, ts_utc"
+
+    cursor = source.execute(query, params)
     total = 0
 
     while True:
@@ -57,7 +65,7 @@ try:
         print(f"Extracted {total:,} rows...")
 
     target.execute("""
-        CREATE INDEX idx_symbol_timestamp
+        CREATE UNIQUE INDEX idx_symbol_timestamp
         ON bars_5m(symbol, ts_utc)
     """)
     target.commit()
@@ -66,6 +74,12 @@ try:
     print(f"Rows extracted: {total:,}")
     print(f"Database: {OUTPUT}")
     print(f"Size: {OUTPUT.stat().st_size / (1024 * 1024):.2f} MB")
+
+    for row in target.execute(
+        "SELECT symbol, MIN(ts_utc), MAX(ts_utc), COUNT(*) "
+        "FROM bars_5m GROUP BY symbol"
+    ):
+        print(row)
 
 finally:
     source.close()

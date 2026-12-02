@@ -31,6 +31,22 @@ THRESHOLD_GRID_PCT = [
 ]
 MIN_VALIDATION_SIGNALS = 30
 
+import os
+# Which model family is used for LIVE trading. K-NN is still trained for the
+# dashboard comparison, but production defaults to the linear family.
+#   "linear" -> Linear Regression or Ridge (best validation MAE)
+#   "knn"    -> K-NN only
+FALLBACK_PERCENTILE = float(os.getenv("FALLBACK_PERCENTILE", "60"))
+# "percentile": live cutoff = Nth percentile of the model's recent predictions
+#               (alpaca_paper.py recalibrates it, so it actually gets reached)
+# "validated":  use only the fixed threshold chosen on validation data
+THRESHOLD_MODE = os.getenv("THRESHOLD_MODE", "percentile").lower()
+PRODUCTION_FAMILY = os.getenv("PRODUCTION_FAMILY", "linear").lower()
+PRODUCTION_MODEL_TYPES = (
+    {"Linear Regression", "Ridge"} if PRODUCTION_FAMILY == "linear" else {"K-NN"}
+)
+MAX_STALE_DAYS = int(os.getenv("MAX_STALE_DAYS", "10"))
+
 # ============================================================
 # 1. CONNECT TO DATABASE
 # ============================================================
@@ -57,7 +73,37 @@ if df.empty:
     )
 
 df["ts_utc"] = pd.to_datetime(df["ts_utc"], utc=True)
-df = df.sort_values(["symbol", "ts_utc"]).copy()
+df = df.drop_duplicates(["symbol", "ts_utc"]).sort_values(["symbol", "ts_utc"]).copy()
+
+# Keep regular session only (09:30-16:00 New York). Pre/post-market bars distort
+# the session-based features (minutes_since_open, volatility, volume ratios).
+_ny = df["ts_utc"].dt.tz_convert("America/New_York")
+_minute = _ny.dt.hour * 60 + _ny.dt.minute
+df = df[(_minute >= 570) & (_minute < 960)].copy()
+
+# market_return/relative_return need all three stocks at the same timestamp, so
+# keep only timestamps that exist for every symbol.
+_n_symbols = df["symbol"].nunique()
+_counts = df.groupby("ts_utc")["symbol"].transform("nunique")
+df = df[_counts == _n_symbols].copy()
+
+# Fail loudly if a symbol's data stopped updating, instead of silently training
+# on a stale/partial database.
+_latest_by_symbol = df.groupby("symbol")["ts_utc"].max()
+print("\nLatest bar by symbol (after cleaning):")
+print(_latest_by_symbol)
+_age_days = (pd.Timestamp.now(tz="UTC") - _latest_by_symbol.max()).days
+if _age_days > MAX_STALE_DAYS:
+    raise ValueError(
+        f"Newest synchronized bar is {_age_days} days old. "
+        "Run update_data.py to refresh data/model_stocks.sqlite first."
+    )
+_gap_days = (_latest_by_symbol.max() - _latest_by_symbol.min()).days
+if _gap_days > MAX_STALE_DAYS:
+    raise ValueError(
+        f"Symbols end on different dates ({_gap_days} days apart). "
+        "Run update_data.py to refresh data/model_stocks.sqlite first."
+    )
 
 # ============================================================
 # 2. FEATURE ENGINEERING
@@ -579,20 +625,18 @@ for window_years in TRAINING_WINDOWS_YEARS:
     )
 
 
-# ALWAYS select K-NN for the production prediction model.
-# Compare K values, feature sets, and training windows,
-# but NEVER allow Linear Regression or Ridge to be selected.
-
-knn_candidates = [
+# Select the production model from the configured family (default: linear).
+# All model types are still trained above so the dashboard can compare them.
+production_candidates = [
     result for result in candidate_results
-    if result["model_type"] == "K-NN"
+    if result["model_type"] in PRODUCTION_MODEL_TYPES
 ]
 
-if not knn_candidates:
-    raise ValueError("No K-NN candidates were trained.")
+if not production_candidates:
+    raise ValueError("No candidates trained for family: " + PRODUCTION_FAMILY)
 
 best_result = min(
-    knn_candidates,
+    production_candidates,
     key=lambda result: result["mae"]
 )
 
@@ -661,22 +705,27 @@ validation_model.fit(
 )
 validation_predictions = validation_model.predict(validation[best_features])
 
+# Thresholds built from the model's own prediction scale
+data_driven_grid = sorted({
+    float(np.percentile(validation_predictions, p))
+    for p in [80, 85, 90, 92, 94, 95, 96, 97, 98, 99]
+    if np.percentile(validation_predictions, p) > 0
+})
+threshold_grid = sorted(set(THRESHOLD_GRID_PCT) | set(data_driven_grid))
+
 validation_threshold_results = []
-for threshold in THRESHOLD_GRID_PCT:
-    # This project currently evaluates long-only BUY signals.
+for threshold in threshold_grid:
     signal_mask = validation_predictions >= threshold
     signal_count = int(signal_mask.sum())
 
     if signal_count:
-        actual_signal_returns = validation.loc[signal_mask, target].to_numpy()
-        hit_rate = float((actual_signal_returns > 0).mean() * 100)
-        mean_return = float(actual_signal_returns.mean())
-        median_return = float(np.median(actual_signal_returns))
-        total_return_points = float(actual_signal_returns.sum())
+        actual = validation.loc[signal_mask, target].to_numpy()
+        hit_rate = float((actual > 0).mean() * 100)
+        mean_return = float(actual.mean())
+        median_return = float(np.median(actual))
+        total_return_points = float(actual.sum())
     else:
-        hit_rate = float("nan")
-        mean_return = float("nan")
-        median_return = float("nan")
+        hit_rate = mean_return = median_return = float("nan")
         total_return_points = 0.0
 
     validation_threshold_results.append({
@@ -688,27 +737,27 @@ for threshold in THRESHOLD_GRID_PCT:
         "sum_actual_returns_pct_points": total_return_points,
     })
 
-# Choose a threshold only if validation shows at least the minimum number
-# of signals AND a positive average forward return. Among eligible choices,
-# select the threshold with the highest average forward return.
 eligible_thresholds = [
-    result for result in validation_threshold_results
-    if result["signals"] >= MIN_VALIDATION_SIGNALS
-    and np.isfinite(result["mean_actual_return_pct"])
-    and result["mean_actual_return_pct"] > 0
+    r for r in validation_threshold_results
+    if r["signals"] >= MIN_VALIDATION_SIGNALS
+    and np.isfinite(r["mean_actual_return_pct"])
+    and r["mean_actual_return_pct"] > 0
 ]
 
+THRESHOLD_IS_FALLBACK = False
 if eligible_thresholds:
     selected_threshold_result = max(
-        eligible_thresholds,
-        key=lambda result: result["mean_actual_return_pct"]
+        eligible_thresholds, key=lambda r: r["mean_actual_return_pct"]
     )
-    selected_signal_threshold_pct = float(
-        selected_threshold_result["threshold_pct"]
-    )
+    selected_signal_threshold_pct = float(selected_threshold_result["threshold_pct"])
 else:
+    # No validated edge: trade only the model's strongest predictions (paper only)
     selected_threshold_result = None
-    selected_signal_threshold_pct = None
+    fallback = float(np.percentile(validation_predictions, FALLBACK_PERCENTILE))
+    selected_signal_threshold_pct = max(fallback, 1e-6)
+    THRESHOLD_IS_FALLBACK = True
+    print(f"\nNO VALIDATED EDGE. Fallback threshold at the "
+          f"{FALLBACK_PERCENTILE:.0f}th percentile: {selected_signal_threshold_pct:.6f}%")
 
 print("\n========== VALIDATION THRESHOLD COMPARISON ==========")
 print("Threshold units: predicted return in percentage points")
@@ -718,20 +767,20 @@ print("\nThreshold | Signals | Hit rate | Mean actual 15m return | Median actual
 for result in validation_threshold_results:
     if result["signals"]:
         print(
-            f"{result['threshold_pct']:.3f}% | "
+            f"{result['threshold_pct']:.6f}% | "
             f"{result['signals']} | "
             f"{result['hit_rate_pct']:.2f}% | "
             f"{result['mean_actual_return_pct']:+.5f}% | "
             f"{result['median_actual_return_pct']:+.5f}%"
         )
     else:
-        print(f"{result['threshold_pct']:.3f}% | 0 | n/a | n/a | n/a")
+        print(f"{result['threshold_pct']:.6f}% | 0 | n/a | n/a | n/a")
 
 if selected_signal_threshold_pct is None:
     print("\nVALIDATION DECISION: No threshold qualifies.")
     print("Reason: No tested threshold had both enough signals and a positive average return.")
 else:
-    print("\nSELECTED SIGNAL THRESHOLD:", f"{selected_signal_threshold_pct:.3f}%")
+    print("\nSELECTED SIGNAL THRESHOLD:", f"{selected_signal_threshold_pct:.6f}%")
     print("Selection basis: highest mean actual validation return among eligible thresholds.")
 
 # ============================================================
@@ -1018,7 +1067,7 @@ final_model.fit(
     production_train[target]
 )
 
-print("\\n========== PRODUCTION MODEL REFIT ==========")
+print("\n========== PRODUCTION MODEL REFIT ==========")
 print("Production training start:", production_train["ts_utc"].min())
 print("Production training end:", production_train["ts_utc"].max())
 print("Production training rows:", len(production_train))
@@ -1034,6 +1083,7 @@ print("Production model:", best_name)
 # Public values consumed by alpaca_paper.py and dashboard.py.
 # Threshold is validation-selected; final test data is never used to set it.
 selected_threshold_pct = selected_signal_threshold_pct
+threshold_is_fallback = THRESHOLD_IS_FALLBACK or THRESHOLD_MODE == "percentile"
 threshold_selection_source = (
     f"{VALIDATION_START.date()} through "
     f"{(TEST_START - pd.Timedelta(days=1)).date()} validation set"

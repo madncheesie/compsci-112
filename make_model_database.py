@@ -37,7 +37,7 @@ try:
     query = """
         SELECT symbol, ts_utc, open, high, low, close, volume
         FROM bars_5m
-        WHERE symbol IN ('AAPL', 'MSFT', 'NVDA')
+        WHERE symbol IN ('AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL')
           AND ts_utc >= ?
     """
     params = [START_DATE]

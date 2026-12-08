@@ -383,8 +383,7 @@ def train_regression_model(conn):
 
     print("\n========== INDIVIDUAL STOCK PERFORMANCE ==========")
 
-    for symbol in ["AAPL", "MSFT", "NVDA"]:
-
+for symbol in ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL"]:
         stock_test = test[
             test["symbol"] == symbol
         ]

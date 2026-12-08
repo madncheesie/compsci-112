@@ -38,7 +38,7 @@ def load_bars() -> pd.DataFrame:
     conn = sqlite3.connect(DB_PATH)
     df = pd.read_sql_query(
         "SELECT symbol, ts_utc, open, high, low, close, volume FROM bars_5m "
-        "WHERE symbol IN ('AAPL','MSFT','NVDA') ORDER BY symbol, ts_utc", conn)
+        "WHERE symbol IN ('AAPL','MSFT','NVDA', 'AMZN', 'GOOGL') ORDER BY symbol, ts_utc", conn)
     conn.close()
     df["ts_utc"] = pd.to_datetime(df["ts_utc"], utc=True)
     df = df.drop_duplicates(["symbol", "ts_utc"]).sort_values(["symbol", "ts_utc"])

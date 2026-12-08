@@ -59,7 +59,7 @@ conn = sqlite3.connect(DB_PATH)
 query = """
 SELECT symbol, ts_utc, open, high, low, close, volume
 FROM bars_5m
-WHERE symbol IN ('AAPL', 'MSFT', 'NVDA')
+WHERE symbol IN ('AAPL', 'MSFT', 'NVDA', "AMZN", "GOOGL")
   AND ts_utc >= '2022-03-01'
 ORDER BY symbol, ts_utc;
 """
@@ -956,7 +956,7 @@ else:
     test_results_frame["buy_signal"] = (
         test_results_frame["predicted_return"] >= selected_signal_threshold_pct
     )
-    for symbol in ["AAPL", "MSFT", "NVDA"]:
+    for symbol in ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL"]:
         stock_signals = test_results_frame[
             (test_results_frame["symbol"] == symbol)
             & test_results_frame["buy_signal"]
@@ -1011,7 +1011,7 @@ for actual, predicted in zip(y_test.head(10), test_predictions[:10]):
 
 print("\n========== INDIVIDUAL STOCK PERFORMANCE ==========")
 
-for symbol in ["AAPL", "MSFT", "NVDA"]:
+for symbol in ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL"]:
     stock_test = test[test["symbol"] == symbol]
     stock_predictions = final_model.predict(
         stock_test[best_features]

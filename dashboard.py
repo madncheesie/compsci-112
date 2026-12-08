@@ -32,7 +32,7 @@ stock_choice = tk.StringVar(value="AAPL")
 stock_menu = ttk.Combobox(
     controls,
     textvariable=stock_choice,
-    values=["AAPL", "MSFT", "NVDA"],
+    values=["AAPL", "MSFT", "NVDA", 'AMZN', 'GOOGL'],
     state="readonly",
     width=10
 )

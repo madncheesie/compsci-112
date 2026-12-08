@@ -37,7 +37,7 @@ def train_regression_model(conn):
     sql = """
         SELECT symbol, ts_utc, open, high, low, close, volume
         FROM bars_5m
-        WHERE symbol IN ('AAPL', 'MSFT', 'NVDA')
+        WHERE symbol IN ('AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL')
 AND ts_utc >= '2022-03-01'
 AND ts_utc < '2026-07-23'
         ORDER BY symbol, ts_utc

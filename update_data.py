@@ -21,7 +21,7 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
-SYMBOLS = ["AAPL", "MSFT", "NVDA"]
+SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL"]
 DB_PATH = Path(__file__).resolve().parent / "data" / "model_stocks.sqlite"
 
 

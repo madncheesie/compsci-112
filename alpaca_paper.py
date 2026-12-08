@@ -22,7 +22,7 @@ from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus
 from alpaca.trading.requests import MarketOrderRequest, GetOrdersRequest
 
 
-SYMBOLS = ["AAPL", "MSFT", "NVDA"]
+SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL"]
 DEFAULT_NOTIONAL_USD = 10.0
 DEFAULT_LOG_PATH = "alpaca_paper_log.csv"
 
@@ -344,6 +344,10 @@ def main() -> None:
         * (1 + latest["predicted_return"] / 100)
     )
 
+    # Class demo: forced pick, even if the prediction is negative
+    effective_threshold = float(latest["predicted_return"].max())
+    threshold_valid = True
+    print("FORCED PICK MODE: buying the top-ranked stock, not a proven signal")
     # --------------------------------------------------
     # DISPLAY SIGNALS
     # --------------------------------------------------
